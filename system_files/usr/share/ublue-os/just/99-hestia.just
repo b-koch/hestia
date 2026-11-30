@@ -71,9 +71,9 @@ hestia-install-flatpaks:
 
 # Fetch steam art for non-steam games.
 [group("hestia")]
-hestia-fetch-steam-art:
+hestia-fetch-steam-art *ARGS:
     #!/usr/bin/env bash
-    /usr/lib/hestia/steam-art-fetch.py
+    /usr/lib/hestia/steam-art-fetch.py {{ ARGS }}
 
 # Remove orphaned steam/proton prefixes.
 [group("hestia")]
