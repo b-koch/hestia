@@ -22,6 +22,8 @@ REMNANTS=(
   "/usr/share/applications/com.gerbilsoft.rom-properties.rp-config.desktop"
   "/usr/share/applications/net.lutris.Lutris.desktop"
   "/usr/share/applications/net.lutris.Lutris1.desktop"
+  "/usr/share/applications/bazzite-steam-bpm.desktop"
+  "/usr/share/applications/gamescope.desktop"
 )
 
 for target in "${REMNANTS[@]}"; do
