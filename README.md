@@ -2,7 +2,7 @@
 
 A production-focused desktop image built with the ublue-os image template.
 
-Hestia is a personal Linux image designed for development, productivity, and everyday computing while retaining the gaming optimizations and hardware support that make Bazzite a strong foundation.
+Hestia is a personal Linux image designed for development, productivity and everyday computing.
 
 **This is a work in progress.**
 
