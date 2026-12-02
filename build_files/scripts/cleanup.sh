@@ -28,6 +28,8 @@ for target in "${REMNANTS[@]}"; do
   rm -rf "$target"
 done
 
+dnf5 autoremove -y
+
 
 log "Disabling StartupNotify for installed desktop entries"
 sed -i 's/StartupNotify=true/StartupNotify=false/g' /usr/share/applications/*.desktop

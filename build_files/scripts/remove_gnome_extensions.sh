@@ -10,6 +10,8 @@ EXTENSIONS=(
   "desktop-cube@schneegans.github.com"
   "gsconnect@andyholmes.github.io"
   "user-theme@gnome-shell-extensions.gcampax.github.com"
+  "add-to-steam@pupper.space"
+  "touchup@mityax"
 )
 
 for extension in "${EXTENSIONS[@]}"; do

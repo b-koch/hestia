@@ -15,7 +15,7 @@ curl -fsSL "$ARCHIVE_URL" | tar -xz -C "$tmp_dir" --strip-components=1
 install -Dm755 "$tmp_dir/dist/adz" /usr/lib/hestia/anti-deadzone/adz
 ln -sf /usr/lib/hestia/anti-deadzone/adz /usr/bin/adz
 
-# Install fallback system config & udev rule for /dev/uinput
+# Install fallback system confi< & udev rule for /dev/uinput
 install -Dm644 "$tmp_dir/config.example.json" /etc/hestia/anti-deadzone/config.json
 install -Dm644 "$tmp_dir/packaging/udev/99-uinput.rules" /usr/lib/udev/rules.d/99-uinput.rules
 

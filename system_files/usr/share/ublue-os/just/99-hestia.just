@@ -69,18 +69,6 @@ hestia-install-flatpaks:
     #!/usr/bin/env bash
     /usr/lib/hestia/install-flatpaks.sh
 
-# Fetch steam art for non-steam games.
-[group("hestia")]
-hestia-fetch-steam-art *ARGS:
-    #!/usr/bin/env bash
-    /usr/lib/hestia/steam-art-fetch.py {{ ARGS }}
-
-# Remove orphaned steam/proton prefixes.
-[group("hestia")]
-hestia-remove-orphaned-prefixes:
-    #!/usr/bin/env bash
-    /usr/lib/hestia/steam-remove-orphaned-prefixes.sh
-
 # Disable StartupNotify for user .desktop entries.
 [group("hestia")]
 hestia-fix-startup-notify:
