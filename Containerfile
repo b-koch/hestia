@@ -5,7 +5,7 @@ COPY system_files /system_files
 
 # Base Image
 # Universal Blue Images: https://github.com/orgs/ublue-os/packages
-FROM ghcr.io/ublue-os/bazzite-gnome:stable@sha256:4c63d11b5780fff86a8a2850b47bb185599329da655b0e1ef10c61bc48c421c2
+FROM ghcr.io/ublue-os/bazzite-gnome:stable@sha256:a13e0843cf55b0b244227b39ed8ab6ceeaf722f14c0e17e8ae083b44791b4ce9
 
 RUN rm -rf /opt && mkdir -p /opt
 
