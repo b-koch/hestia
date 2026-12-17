@@ -14,7 +14,7 @@ import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {customStyle} from './customStyle.js';
-import {RoundedCornersEffect, ShadowRoomEffect} from './roundedCornersEffect.js';
+import {HdrRoundedCornersEffect, RoundedCornersEffect, ShadowRoomEffect, showsHdr} from './roundedCornersEffect.js';
 import {SharpRoundedCornersEffect, newSnippet} from './sharpRoundedCornersEffect.js';
 import {compileStyle} from './shadowProfile.js';
 import {STYLE_KEYS, StyleValues} from './styleSettings.js';
@@ -62,11 +62,18 @@ function appId(win) {
         top = parent;
         parent = top.get_transient_for();
     }
+    const tracker = Shell.WindowTracker.get_default();
     if (!parent)
-        return Shell.WindowTracker.get_default().get_window_app(win)?.get_id();
+        return tracker.get_window_app(win)?.get_id();
     const apps = Shell.AppSystem.get_default();
+    const instance = top.get_wm_class_instance();
     const wmClass = top.get_wm_class();
-    return (apps.lookup_startup_wmclass(wmClass) ?? apps.lookup_desktop_wmclass(wmClass))?.get_id();
+    const lookupId = id => id ? apps.lookup_app(`${id}.desktop`) : null;
+    const app = apps.lookup_startup_wmclass(instance) ?? apps.lookup_startup_wmclass(wmClass) ??
+        apps.lookup_desktop_wmclass(instance) ?? apps.lookup_desktop_wmclass(wmClass) ??
+        lookupId(top.get_sandboxed_app_id()) ?? lookupId(top.get_gtk_application_id()) ??
+        (!top.is_remote() && top.get_pid() > 0 ? tracker.get_app_from_pid(top.get_pid()) : null);
+    return app?.get_id();
 }
 
 // A style's values, its custom style built once. Without a border method, the next style's applies.
@@ -89,9 +96,8 @@ export class WindowTracker {
         this._extensionPath = extensionPath;
         this._settings = settings;
         this._values = new StyleValues(settings);
-        this._sharpSnippet = newSnippet();
+        this._sharpSnippet = null;
         this._styles = null;
-        this._overviewShown = Main.overview.visible && !Main.overview.animationInProgress;
 
         this._settings.connectObject('change-event', (_settings, keys) => {
             this._settingsChanged(keys && keys.map(key => GLib.quark_to_string(key)));
@@ -105,12 +111,11 @@ export class WindowTracker {
         global.display.connectObject('window-created',
             (_display, win) => this._track(win.get_compositor_private()), this);
 
-        const overviewShown = shown => {
-            this._overviewShown = shown;
+        const overviewChanged = () => {
             if (!this._rules.overview)
                 this._syncAll();
         };
-        Main.overview.connectObject('shown', () => overviewShown(true), 'hiding', () => overviewShown(false), this);
+        Main.overview.connectObject('showing', overviewChanged, 'hidden', overviewChanged, this);
     }
 
     destroy() {
@@ -131,7 +136,7 @@ export class WindowTracker {
      */
     roundingFor(win, toolkit) {
         const {allowlist, apps, toolkits, switchedOff, overview} = this._rules;
-        if (this._overviewShown && !overview)
+        if (Main.overview.visible && !overview)
             return null;
         const app = appId(win);
         const listed = toolkits.includes(toolkit) || apps.includes(app);
@@ -153,6 +158,7 @@ export class WindowTracker {
     }
 
     get sharpSnippet() {
+        this._sharpSnippet ??= newSnippet();
         return this._sharpSnippet;
     }
 
@@ -238,13 +244,14 @@ class RoundedWindow {
         this._updated = [];
         this._tiling = tilingOf(this._metaWindow);
         this._fullscreen = this._metaWindow.fullscreen;
+        this._hdr = actor.peek_stage_views().some(showsHdr);
 
         const sync = () => this.sync();
         // An X11 window gets its surface, or a new one, after it is created.
         actor.connectObject('notify::size', sync, 'child-added', sync, 'damaged', () => {
             if (this._pictureDrawn())
                 this.sync();
-        }, this);
+        }, 'stage-views-changed', () => this._syncHdr(), this);
         // The Shell finds the window's app again on these, so sync after it.
         this._metaWindow.connectObject('notify::appears-focused', sync, 'notify::window-type', sync,
             'notify::wm-class', sync, GObject.ConnectFlags.AFTER,
@@ -256,11 +263,8 @@ class RoundedWindow {
         this._actor.disconnectObject(this);
         this._metaWindow.disconnectObject(this);
         this._texture?.disconnectObject(this);
-        if (this._effect) {
-            this._actor.remove_effect(this._effect);
-            this._actor.remove_effect(this._sharp);
-            this._actor.remove_effect(this._room);
-        }
+        if (this._effect)
+            this._removeEffects();
     }
 
     sync() {
@@ -268,16 +272,18 @@ class RoundedWindow {
         [, this._width, this._height] = this._texture ? this._texture.get_preferred_size() : [false, 0, 0];
 
         const drawing = this._drawing();
+        const sharp = this._tracker.keepsSharp;
+        if (this._effect && Boolean(this._sharp) !== sharp)
+            this._removeEffects();
         if (drawing && !this._effect)
-            this._addEffects();
+            this._addEffects(sharp);
         if (drawing)
             this._update(drawing);
-        const sharp = drawing !== null && this._tracker.keepsSharp;
-        const plain = drawing !== null && !sharp;
-        if (this._effect && (this._effect.enabled !== plain || this._sharp.enabled !== sharp)) {
-            this._room.enabled = drawing !== null;
-            this._effect.enabled = plain;
-            this._sharp.enabled = sharp;
+        const active = drawing !== null;
+        const drawer = this._sharp ?? this._effect;
+        if (drawer && drawer.enabled !== active) {
+            this._room.enabled = active;
+            drawer.enabled = active;
             this._actor.invalidate_paint_volume();
         }
     }
@@ -330,18 +336,42 @@ class RoundedWindow {
         return state.draws || radii.some(r => r > 0) ? {...rounding, state, radii} : null;
     }
 
+    // HDR follows the window's monitors, whose views mutter makes anew as HDR switches. Off screen, it keeps its own.
+    _syncHdr() {
+        const views = this._actor.peek_stage_views();
+        const hdr = views.some(showsHdr);
+        if (views.length === 0 || hdr === this._hdr)
+            return;
+        this._hdr = hdr;
+        if (this._effect) {
+            this._removeEffects();
+            this.sync();
+        }
+    }
+
     // Ours go first, as effects like the Shell's dimmer size themselves from those before them.
-    // Moving an effect drops its animations, so this happens once; later, ours are only disabled.
-    _addEffects() {
-        this._effect = new RoundedCornersEffect();
+    // Moving an effect drops its animations, so this happens once, or as HDR or sharp switches; else ours are disabled.
+    _addEffects(sharp) {
+        this._effect = this._hdr ? new HdrRoundedCornersEffect() : new RoundedCornersEffect();
+        this._effect.enabled = !sharp;
         this._room = new ShadowRoomEffect(this._effect);
-        this._sharp = new SharpRoundedCornersEffect(this._tracker.sharpSnippet);
+        this._sharp = sharp ? new SharpRoundedCornersEffect(this._tracker.sharpSnippet, this._effect) : null;
         const others = this._actor.get_effects();
         others.forEach(effect => this._actor.remove_effect(effect));
         this._actor.add_effect_with_name(ROOM_NAME, this._room);
         this._actor.add_effect_with_name(EFFECT_NAME, this._effect);
-        this._actor.add_effect_with_name(SHARP_NAME, this._sharp);
+        if (this._sharp)
+            this._actor.add_effect_with_name(SHARP_NAME, this._sharp);
         others.forEach(effect => this._actor.add_effect(effect));
+    }
+
+    _removeEffects() {
+        this._actor.remove_effect(this._effect);
+        if (this._sharp)
+            this._actor.remove_effect(this._sharp);
+        this._actor.remove_effect(this._room);
+        this._effect = this._sharp = this._room = null;
+        this._updated = [];
     }
 
     // The frame's margins sit inside the app's picture, which on X11 can lag behind the buffer.
@@ -360,11 +390,12 @@ class RoundedWindow {
 
         // Each update repaints the window, so one that changes nothing is skipped.
         const look = this._metaWindow.appearsFocused ? state.focused : state.backdrop;
-        const update = [x1, y1, x2, y2, radii, look, border, borderWidth];
+        const declared = !frame.equal(buffer);
+        const update = [x1, y1, x2, y2, radii, look, border, borderWidth, declared];
         if (update.every((value, i) => value === this._updated[i]))
             return;
         this._updated = update;
-        for (const effect of [this._effect, this._sharp])
-            effect.update([x1, y1, x2, y2], radii, look, border, borderWidth);
+        this._effect.update([x1, y1, x2, y2], radii, look, border, borderWidth, declared);
+        this._sharp?.update([x1, y1, x2, y2], radii, look, border, declared);
     }
 }
