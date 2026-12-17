@@ -2,7 +2,7 @@
 set -euo pipefail
 
 echo "Restoring stock Fedora logos/icons/plymouth watermark..."
-dnf5 install -y fedora-logos
+dnf5 reinstall -y generic-logos
 
 # echo "Removing unreferenced Bazzite-only logo assets..."
 # rm -f /usr/share/icons/hicolor/scalable/places/bazzite-logo-le.svg
