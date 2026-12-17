@@ -8,12 +8,16 @@
 
 import Clutter from 'gi://Clutter';
 import Cogl from 'gi://Cogl';
+import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
+import Shell from 'gi://Shell';
 
 import {SHADOW_SLOTS} from './shadowProfile.js';
 
 // Clutter sets each uniform as a single value, so every shadow layer has uniforms of its own.
 const SLOTS = Array.from({length: SHADOW_SLOTS}, (_, i) => i);
+// A window whose size changed this recently counts as being resized, even when frames are slow.
+const RESIZE_MS = 500;
 
 export const DECLARATIONS = `
 // In actor pixels; the radii run clockwise from top-left.
@@ -27,6 +31,8 @@ uniform float smear;
 uniform float borderRemovalWidth;
 uniform float clip;
 uniform float pictureOpacity;
+// 1 when the app tells mutter where its frame is in its picture.
+uniform float declared;
 
 uniform float outlineWidth;
 uniform float outlineOffset;
@@ -49,6 +55,26 @@ float cornerRadius(vec4 corners, vec2 p) {
 float sdRoundRect(vec2 p, vec2 halfSize, float r) {
     vec2 q = abs(p) - halfSize + r;
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+// Toolkits' own shadows fade to 5/255 or less by the edge of their picture.
+const float CLEAR = 10.0 / 255.0;
+
+float alphaAt(sampler2D picture, vec2 p) {
+    return texture2D(picture, (p - fboMap.xy) / fboMap.zw).a;
+}
+
+// The most opaque of the frame's outermost pixels, a third and two thirds along each edge.
+float edgeAlpha(sampler2D picture) {
+    vec2 near = bounds.xy + 0.5 / texelScale;
+    vec2 far = bounds.zw - 0.5 / texelScale;
+    vec2 a = mix(bounds.xy, bounds.zw, 1.0 / 3.0);
+    vec2 b = mix(bounds.xy, bounds.zw, 2.0 / 3.0);
+    float top = max(alphaAt(picture, vec2(a.x, near.y)), alphaAt(picture, vec2(b.x, near.y)));
+    float bottom = max(alphaAt(picture, vec2(a.x, far.y)), alphaAt(picture, vec2(b.x, far.y)));
+    float left = max(alphaAt(picture, vec2(near.x, a.y)), alphaAt(picture, vec2(near.x, b.y)));
+    float right = max(alphaAt(picture, vec2(far.x, a.y)), alphaAt(picture, vec2(far.x, b.y)));
+    return max(max(top, bottom), max(left, right));
 }
 
 // GTK's box shadow, from gsk/gpu/shaders/gskgpuboxshadow.glsl (LGPL-2.1-or-later).
@@ -160,8 +186,10 @@ float maxRadius = min(halfSize.x, halfSize.y);
 float r = min(cornerRadius(radii, p), maxRadius);
 float d = sdRoundRect(p, halfSize, r);
 
-// Deeper inside the window there is nothing to replace or draw over.
-if (d > -(max(removalWidth, -outlineOffset) + 0.5 / texelScale)) {
+// Deeper inside the window there is nothing to replace or draw over. An app that doesn't say where its frame is, and
+// leaves the edges of its picture clear, draws its own corners and shadow inside them.
+if (d > -(max(removalWidth, -outlineOffset) + 0.5 / texelScale) &&
+        (declared > 0.5 || edgeAlpha(cogl_sampler0) > CLEAR)) {
     float content = coverage(d);
 
     float removalBand = content - coverage(d + removalWidth);
@@ -192,12 +220,14 @@ if (d > -(max(removalWidth, -outlineOffset) + 0.5 / texelScale)) {
  * @param {number[]} radii - Clockwise from top-left, in actor pixels.
  * @param {object} look - A look from compileStyle().
  * @param {string} border - How the app's own border is hidden: 'off', 'clip', or else extended.
+ * @param {boolean} declared - Whether the app tells mutter where its frame is in its picture.
  * @returns {Array<[string, number[]]>}
  */
-export function lookUniforms(bounds, radii, look, border) {
+export function lookUniforms(bounds, radii, look, border, declared) {
     return [
         ['clip', [border === 'clip' ? 1 : 0]],
         ['bounds', bounds],
+        ['declared', [declared ? 1 : 0]],
         ['radii', radii],
         ['outlineWidth', [look.outlineWidth]],
         ['outlineOffset', [look.outlineOffset]],
@@ -207,48 +237,148 @@ export function lookUniforms(bounds, radii, look, border) {
 }
 
 /**
- * How much further than its width an app blurs its own border: one pixel at a fractional scale.
+ * The scale the app draws its picture at, in buffer pixels per actor pixel.
  *
  * @param {Meta.WindowActor} actor
- * @returns {number} In actor pixels; none for a stretched buffer, like a video player's 1x1 one.
+ * @returns {number} Below 1 for a stretched buffer, like a video player's 1x1 one.
  */
-export function appBlur(actor) {
+function pictureScale(actor) {
     const content = actor.get_texture();
     const buffer = content.get_texture();
     const [, logicalWidth, logicalHeight] = content.get_preferred_size();
-    const appScale = Math.sqrt(buffer.get_width() * buffer.get_height() / (logicalWidth * logicalHeight));
-    return appScale > 1 && appScale % 1 !== 0 ? 1 / appScale : 0;
+    return Math.sqrt(buffer.get_width() * buffer.get_height() / (logicalWidth * logicalHeight));
 }
 
 /**
- * The opacity of the window's picture, where mutter applies an X11 window's opacity and some extensions fade it.
+ * How much further than its width an app blurs its own border: one pixel at a fractional scale.
  *
  * @param {Meta.WindowActor} actor
- * @returns {number} In 0..1.
+ * @returns {number} In actor pixels; none for a stretched buffer.
  */
-export function pictureOpacity(actor) {
-    const picture = actor.get_children().find(child => child.constructor.$gtype.name.startsWith('MetaSurface'));
-    return picture.opacity / 255;
+function appBlur(actor) {
+    const appScale = pictureScale(actor);
+    return appScale > 1 && appScale % 1 !== 0 ? 1 / appScale : 0;
 }
 
+// The window actor's child that holds the app's picture.
+function picture(actor) {
+    return actor.get_children().find(child => child.constructor.$gtype.name.startsWith('MetaSurface'));
+}
+
+/**
+ * Whether a monitor blends values above SDR white, for which mutter's own buffers hold floats.
+ *
+ * @param {Clutter.StageView} view
+ * @returns {boolean}
+ */
+export function showsHdr(view) {
+    const state = view.color_state;
+    return state instanceof Clutter.ColorStateParams &&
+        state.required_format() === Clutter.EncodingRequiredFormat.FP16;
+}
+
+// Mutter 49 and 50 tone-map offscreen buffers to the actor's color state, so gamma-blended HDR views need it.
+function needsViewColorState(view) {
+    return showsHdr(view) && !view.color_state.equals(view.color_state.get_blending(true));
+}
+
+/**
+ * A buffer to draw a window into, in floats for HDR, which 8 bits would clip at SDR white.
+ *
+ * @param {Cogl.Context} context
+ * @param {boolean} hdr - As RoundedCornersEffect.hdr.
+ * @param {number} width
+ * @param {number} height
+ * @returns {Cogl.Texture2D}
+ */
+export function newTexture(context, hdr, width, height) {
+    return hdr
+        ? Cogl.Texture2D.new_with_format(context, width, height, Cogl.PixelFormat.RGBA_FP_16161616_PRE)
+        : Cogl.Texture2D.new_with_size(context, width, height);
+}
+
+// GNOME 48-50 use Shell.GLSLEffect; GNOME 51 replaced it with Clutter.ShaderEffect snippets.
+const ShaderEffectBase = GObject.registerClass(Shell.GLSLEffect
+    ? class GlslShaderEffect extends Shell.GLSLEffect {
+        constructor() {
+            super();
+            this._locations = new Map();
+        }
+
+        vfunc_build_pipeline() {
+            this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, DECLARATIONS, CODE, false);
+        }
+
+        _upload(name, values) {
+            if (!this._locations.has(name))
+                this._locations.set(name, this.get_uniform_location(name));
+            this.set_uniform_float(this._locations.get(name), values.length, values);
+            this.queue_repaint();
+        }
+    }
+    : class SnippetShaderEffect extends Clutter.ShaderEffect {
+        vfunc_get_static_snippet() {
+            return Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, DECLARATIONS, CODE);
+        }
+
+        _upload(name, values) {
+            this.set_uniform_float(name, values.length, values);
+        }
+    });
+
 export const RoundedCornersEffect = GObject.registerClass(
-class RoundedCornersEffect extends Clutter.ShaderEffect {
+class RoundedCornersEffect extends ShaderEffectBase {
     constructor() {
         super();
         this._smear = 0;
         this._borderWidth = 0;
+        this._appBlur = 0;
+        this._pictureWidth = 0;
+        this._pictureHeight = 0;
+        this._resizeTimeoutId = 0;
+        this._picture = null;
         this._uniforms = new Map();
+        this._pending = new Set();
+        this._active = true;
     }
 
-    vfunc_get_static_snippet() {
-        return Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, DECLARATIONS, CODE);
-    }
-
-    // The smear follows the window's monitors, which can change without it being drawn again, as an X11 window's do.
+    // What the shader reads from the window is set as it changes, even when an X11 window isn't drawn again.
     vfunc_set_actor(actor) {
-        this.actor?.disconnectObject(this);
+        this.get_actor()?.disconnectObject(this);
+        this._picture?.disconnectObject(this);
+        this._clearResizeTimeout();
         super.vfunc_set_actor(actor);
-        actor?.connectObject('stage-views-changed', () => this._setSmear(), this);
+        if (!actor)
+            return;
+        actor.connectObject('stage-views-changed', () => this._stageViewsChanged(),
+            'resource-scale-changed', () => this._setTexelScale(),
+            'damaged', () => this._pictureCommitted(),
+            'child-added', () => this._watchPicture(), this);
+        this._watchPicture();
+        this._setTexelScale();
+        this._stageViewsChanged();
+    }
+
+    vfunc_set_enabled(enabled) {
+        super.vfunc_set_enabled(enabled);
+        if (!enabled)
+            return;
+        for (const name of this._pending)
+            this._upload(name, this._uniforms.get(name));
+        this._pending.clear();
+    }
+
+    /**
+     * @param {boolean} active - Whether the window is being rounded by any effect.
+     */
+    setActive(active) {
+        this._active = active;
+        if (!active) {
+            this._clearResizeTimeout();
+        } else if (this._borderWidth > 0) {
+            [, this._pictureWidth, this._pictureHeight] = this.get_actor().get_texture().get_preferred_size();
+            this._setAppBlur();
+        }
     }
 
     /**
@@ -257,30 +387,90 @@ class RoundedCornersEffect extends Clutter.ShaderEffect {
      * @param {Clutter.PaintVolume} volume - The one Clutter sizes the framebuffer from.
      */
     mapFramebuffer(volume) {
-        const actor = this.get_actor();
         const origin = volume.get_origin();
-        const spanX = Math.round(volume.get_width()) + 3;
-        const spanY = Math.round(volume.get_height()) + 3;
-        const x = Math.ceil(origin.x + volume.get_width() + 0.75) - spanX;
-        const y = Math.ceil(origin.y + volume.get_height() + 0.75) - spanY;
+        const width = volume.get_width();
+        const height = volume.get_height();
+        const spanX = Math.round(width) + 3;
+        const spanY = Math.round(height) + 3;
+        const x = Math.ceil(origin.x + width + 0.75) - spanX;
+        const y = Math.ceil(origin.y + height + 0.75) - spanY;
         this._setUniform('fboMap', [x, y, spanX, spanY]);
-        this._setUniform('texelScale', [actor.get_resource_scale()]);
-        this._setSmear();
-        this._setBorderRemoval();
-        this._setUniform('pictureOpacity', [pictureOpacity(actor)]);
+    }
+
+    _setTexelScale() {
+        this._setUniform('texelScale', [this.get_actor().get_resource_scale()]);
+    }
+
+    // Mutter sets an X11 window's opacity on its picture, which the window can swap for a new one.
+    _watchPicture() {
+        this._picture?.disconnectObject(this);
+        this._picture = picture(this.get_actor());
+        const setOpacity = () => this._setUniform('pictureOpacity', [this._picture.opacity / 255]);
+        this._picture.connectObject('notify::opacity', setOpacity, this);
+        setOpacity();
     }
 
     // Fractional scales blur the window by up to a texel. Off screen, keep the last value, as Clutter does.
-    _setSmear() {
+    _stageViewsChanged() {
         const views = this.get_actor().peek_stage_views();
         if (views.length > 0)
             this._smear = Math.max(...views.map(view => view.get_scale())) % 1 === 0 ? 0 : 1;
         this._setUniform('smear', [this._smear]);
     }
 
+    /** @returns {boolean} Whether its buffers hold floats, for HDR. */
+    get hdr() {
+        return false;
+    }
+
+    // A resize keeps the app's scale, so it's read at the end, as GJS keeps each buffer read until it collects garbage.
+    _pictureCommitted() {
+        if (this._borderWidth === 0 || !this._active)
+            return;
+        const [, width, height] = this.get_actor().get_texture().get_preferred_size();
+        const resized = width !== this._pictureWidth || height !== this._pictureHeight;
+        this._pictureWidth = width;
+        this._pictureHeight = height;
+        if (!resized) {
+            this._setAppBlur();
+            return;
+        }
+        this._clearResizeTimeout();
+        // Cleared in vfunc_set_actor() when the effect is removed, as on disable.
+        this._resizeTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESIZE_MS, () => {
+            this._resizeTimeoutId = 0;
+            const before = this.borderRemoval;
+            this._setAppBlur();
+            // Keep Windows Sharp reads borderRemoval on paint; wake it when the plain effect is off.
+            if (!this.enabled && this.borderRemoval !== before)
+                this.get_actor().queue_redraw();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _clearResizeTimeout() {
+        if (this._resizeTimeoutId)
+            GLib.source_remove(this._resizeTimeoutId);
+        this._resizeTimeoutId = 0;
+    }
+
+    _setAppBlur() {
+        this._appBlur = appBlur(this.get_actor());
+        this._setBorderRemoval();
+    }
+
     _setBorderRemoval() {
-        const removal = this._borderWidth > 0 ? this._borderWidth + appBlur(this.get_actor()) : 0;
-        this._setUniform('borderRemovalWidth', [removal]);
+        this._setUniform('borderRemovalWidth', [this._borderWidth > 0 ? this._borderWidth + this._appBlur : 0]);
+    }
+
+    /** @returns {number} How far in the shader hides the app's border, in actor pixels. */
+    get borderRemoval() {
+        return this._uniforms.get('borderRemovalWidth')[0];
+    }
+
+    /** @returns {number} The opacity of the window's picture, in 0..1. */
+    get pictureOpacity() {
+        return this._uniforms.get('pictureOpacity')[0];
     }
 
     // Outside a paint, setting a uniform repaints the window.
@@ -289,7 +479,10 @@ class RoundedCornersEffect extends Clutter.ShaderEffect {
         if (last && last.every((value, i) => value === values[i]))
             return;
         this._uniforms.set(name, values);
-        this.set_uniform_float(name, values.length, values);
+        if (this.enabled)
+            this._upload(name, values);
+        else
+            this._pending.add(name);
     }
 
     /**
@@ -298,12 +491,59 @@ class RoundedCornersEffect extends Clutter.ShaderEffect {
      * @param {object} look
      * @param {string} border
      * @param {number} borderWidth
+     * @param {boolean} declared
      */
-    update(bounds, radii, look, border, borderWidth) {
+    update(bounds, radii, look, border, borderWidth, declared) {
+        const hiding = this._borderWidth > 0;
         this._borderWidth = border === 'off' ? 0 : borderWidth;
-        for (const [name, values] of lookUniforms(bounds, radii, look, border))
-            this.set_uniform_float(name, values.length, values);
+        for (const [name, values] of lookUniforms(bounds, radii, look, border, declared))
+            this._setUniform(name, values);
+        if (this._borderWidth > 0 && !hiding)
+            this._appBlur = appBlur(this.get_actor());
         this._setBorderRemoval();
+    }
+});
+
+// For a window on an HDR monitor, which mutter's 8-bit buffer would clip at SDR white. Only these make their own,
+// as GJS keeps each buffer made in JavaScript until it collects garbage.
+export const HdrRoundedCornersEffect = GObject.registerClass(
+class HdrRoundedCornersEffect extends RoundedCornersEffect {
+    vfunc_create_texture(context, width, height) {
+        return newTexture(context, true, Math.max(1, Math.trunc(width)), Math.max(1, Math.trunc(height)));
+    }
+
+    // Mutter 49 and 50 tone-map offscreen buffers to the actor's color state, so HDR windows need the view's.
+    vfunc_set_actor(actor) {
+        if (Shell.GLSLEffect)
+            this.get_actor()?.unset_color_state();
+        super.vfunc_set_actor(actor);
+    }
+
+    setActive(active) {
+        super.setActive(active);
+        this._syncColorState();
+    }
+
+    _stageViewsChanged() {
+        super._stageViewsChanged();
+        this._syncColorState();
+    }
+
+    _syncColorState() {
+        if (!Shell.GLSLEffect)
+            return;
+        const actor = this.get_actor();
+        if (!this._active) {
+            actor.unset_color_state();
+            return;
+        }
+        const view = actor.peek_stage_views().find(needsViewColorState);
+        if (view)
+            actor.set_color_state(view.color_state);
+    }
+
+    get hdr() {
+        return true;
     }
 });
 
@@ -330,6 +570,11 @@ class ShadowRoomEffect extends Clutter.Effect {
             return false;
         this._box = box;
         return true;
+    }
+
+    vfunc_set_enabled(enabled) {
+        super.vfunc_set_enabled(enabled);
+        this._effect.setActive(enabled);
     }
 
     // Clutter asks disabled effects too.

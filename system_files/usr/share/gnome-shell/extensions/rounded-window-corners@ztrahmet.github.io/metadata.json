@@ -4,10 +4,13 @@
   "name": "Rounded Window Corners Native",
   "settings-schema": "org.gnome.shell.extensions.rounded-window-corners-native",
   "shell-version": [
+    "48",
+    "49",
+    "50",
     "51"
   ],
   "url": "https://github.com/ztrahmet/rounded-window-corners",
   "uuid": "rounded-window-corners@ztrahmet.github.io",
-  "version": 9,
-  "version-name": "51.2"
+  "version": 12,
+  "version-name": "51.3"
 }
