@@ -14,7 +14,7 @@
     </key>
 
     <!-- Saved Window States (JSON Object) -->
-    <!-- Format: {"wm_class": {"w": 800, "h": 600, "x": 0, "y": 0, "maximized": false}, ...} -->
+    <!-- Format: {"wm_class": {"layouts": {"<layoutKey>": {"monitorId": "...", "rx": 0, "ry": 0, "width": 800, "height": 600, "maximized": false}}}, ...} -->
     <key name="window-app-states" type="s">
       <default>'{}'</default>
       <summary>Saved window states</summary>
@@ -63,6 +63,20 @@
       <description>Whether to show an icon in the top bar for quick access to Deja Window settings and to toggle its functionality on/off.</description>
     </key>
 
+    <!-- Whether to add a Deja Window toggle and submenu to GNOME Quick Settings -->
+    <key name="show-quick-settings" type="b">
+      <default>false</default>
+      <summary>Show in Quick Settings</summary>
+      <description>Whether to add a Deja Window toggle and menu to the system Quick Settings panel.</description>
+    </key>
+
+    <!-- Whether to add the "Deja Window" submenu to GNOME's window title-bar menu -->
+    <key name="show-window-menu" type="b">
+      <default>true</default>
+      <summary>Show in window menu</summary>
+      <description>Whether to add the "Deja Window" submenu to the window title-bar menu.</description>
+    </key>
+
     <!-- Logical on/off switch surfaced in the top bar indicator's menu. When false,
          the extension stays enabled (so the indicator/menu remain available) but
          all window tracking, restoring and saving is bypassed. -->
@@ -89,6 +103,24 @@
       }'</default>
       <summary>Global default restore rules</summary>
       <description>JSON object of restore_* flags applied to any NORMAL window without its own per-app config, plus an excluded_apps list of rules like {"wm_class": pattern, "match_mode": "wm_class"|"title", "is_regex": bool}.</description>
+    </key>
+
+    <!-- One-shot request written by prefs.js ("Restore all windows now" button):
+         the extension re-applies the saved layout of every open managed window
+         that has a saved state for the current monitor layout. Any non-empty
+         value triggers it; the extension clears the key afterwards. -->
+    <key name="restore-all-request" type="s">
+      <default>''</default>
+      <summary>Pending "restore all windows" request</summary>
+      <description>Set to any non-empty string to make the extension re-apply the saved layout of every managed window that is currently open.</description>
+    </key>
+
+    <!-- Optional keyboard shortcut for the same action, so a drifted layout can
+         be put back without opening a menu. Disabled (empty array) by default. -->
+    <key name="restore-all-shortcut" type="as">
+      <default>[]</default>
+      <summary>Restore all windows shortcut</summary>
+      <description>Keyboard shortcut that re-applies the saved layout of every managed window.</description>
     </key>
 
   </schema>
