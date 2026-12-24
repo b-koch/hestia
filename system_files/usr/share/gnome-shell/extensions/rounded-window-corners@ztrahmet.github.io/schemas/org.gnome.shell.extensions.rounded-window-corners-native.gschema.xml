@@ -13,7 +13,7 @@
     <key name="round-maximized" type="b">
       <default>false</default>
       <summary>Keep maximized and tiled windows rounded</summary>
-      <description>Their outline and shadow follow libadwaita. Fullscreen windows stay square.</description>
+      <description>With their outline, but without a shadow. Fullscreen windows stay square.</description>
     </key>
     <key name="round-overview" type="b">
       <default>true</default>
@@ -82,6 +82,10 @@
       <range min="0" max="1"/>
       <default>0.07</default>
       <summary>Opacity of the outline</summary>
+    </key>
+    <key name="outline-accent" type="b">
+      <default>false</default>
+      <summary>Give the focused window a 2 px accent outline instead</summary>
     </key>
     <key name="shadow-angle" type="i">
       <range min="0" max="359"/>

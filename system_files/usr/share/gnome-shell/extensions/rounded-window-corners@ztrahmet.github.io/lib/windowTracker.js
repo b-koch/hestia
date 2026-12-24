@@ -10,6 +10,7 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -18,7 +19,7 @@ import {HdrRoundedCornersEffect, RoundedCornersEffect, ShadowRoomEffect, showsHd
 import {SharpRoundedCornersEffect, newSnippet} from './sharpRoundedCornersEffect.js';
 import {compileStyle} from './shadowProfile.js';
 import {STYLE_KEYS, StyleValues} from './styleSettings.js';
-import {StyleResolver} from './styleResolver.js';
+import {StyleResolver, accentColor} from './styleResolver.js';
 import {windowToolkit} from './toolkitProbe.js';
 
 const EFFECT_NAME = 'rounded-window-corners';
@@ -79,7 +80,7 @@ function appId(win) {
 // A style's values, its custom style built once. Without a border method, the next style's applies.
 function readStyle(values) {
     return {
-        style: values['custom-style'] ? compileStyle(customStyle(values)) : null,
+        style: values['custom-style'] ? compileStyle(customStyle(values, accentColor())) : null,
         border: values['border-method'],
         borderWidth: values['border-width'],
     };
@@ -104,6 +105,9 @@ export class WindowTracker {
             return false;
         }, this);
         this._settingsChanged(null);
+        // Rereads the styles, which may draw the accent color.
+        St.Settings.get().connectObject('notify::accent-color',
+            () => this._settingsChanged(['outline-accent', 'app-styles', 'toolkit-styles']), this);
 
         for (const actor of global.get_window_actors())
             this._track(actor);
@@ -116,12 +120,17 @@ export class WindowTracker {
                 this._syncAll();
         };
         Main.overview.connectObject('showing', overviewChanged, 'hidden', overviewChanged, this);
+
+        // The Shell closes the remaining windows only after GJS is gone, when an effect's vfuncs would crash it.
+        global.connectObject('shutdown', () => this.destroy(), this);
     }
 
     destroy() {
+        global.disconnectObject(this);
         global.display.disconnectObject(this);
         Main.overview.disconnectObject(this);
         this._settings.disconnectObject(this);
+        St.Settings.get().disconnectObject(this);
 
         for (const actor of this._windows.keys())
             this._untrack(actor);
@@ -330,10 +339,10 @@ class RoundedWindow {
         if (!this._style)
             return null;
 
-        // Tiled and maximized windows take libadwaita's look, rounded only if the settings say so.
-        const state = this._style[this._tiling ?? 'normal'];
-        const radii = this._tiling && this._tracker.roundsMaximized ? this._style.normal.radii : state.radii;
-        return state.draws || radii.some(r => r > 0) ? {...rounding, state, radii} : null;
+        // Tiled and maximized windows take libadwaita's look, or keep their corners and outline if the settings say so.
+        const states = this._tracker.roundsMaximized ? this._style.rounded : this._style;
+        const state = states[this._tiling ?? 'normal'];
+        return state.draws || state.radii.some(r => r > 0) ? {...rounding, state} : null;
     }
 
     // HDR follows the window's monitors, whose views mutter makes anew as HDR switches. Off screen, it keeps its own.
@@ -375,14 +384,14 @@ class RoundedWindow {
     }
 
     // The frame's margins sit inside the app's picture, which on X11 can lag behind the buffer.
-    _update({state, radii, border, borderWidth}) {
+    _update({state, border, borderWidth}) {
         const buffer = this._metaWindow.get_buffer_rect();
         const frame = this._metaWindow.get_frame_rect();
         const x1 = frame.x - buffer.x;
         const y1 = frame.y - buffer.y;
         const x2 = this._width - (buffer.x + buffer.width - frame.x - frame.width);
         const y2 = this._height - (buffer.y + buffer.height - frame.y - frame.height);
-        const {reach} = state;
+        const {radii, reach} = state;
         if (this._room.setBox([x1 - reach, y1 - reach, x2 + reach, y2 + reach])) {
             this._actor.invalidate_paint_volume();
             this._actor.queue_redraw();
