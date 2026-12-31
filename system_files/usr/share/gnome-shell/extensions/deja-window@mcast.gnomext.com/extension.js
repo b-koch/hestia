@@ -242,19 +242,29 @@ export default class DejaWindowExtension extends Extension {
         // The id is kept so disable() can drop the source if it never got to run.
         // Locking the session disables the extension and unlocking enables it again (metadata.json
         // declares no 'unlock-dialog' session mode), so this walk also runs on every unlock. Restoring
-        // windows that are already placed is wrong there: it re-applies maximized/workspace state and,
-        // since Mutter's make_above()/unmake_above() raise the window, pulls the app to the front of
-        // the stack. After a lock the still-open windows are re-adopted for saving only.
-        const adoptWithoutRestore = this._disabledByLock === true;
+        // windows that were already placed before the lock is wrong there: it re-applies maximized /
+        // workspace state and, since Mutter's make_above()/unmake_above() raise the window, pulls the
+        // app to the front of the stack. However, windows that had never been restored before the lock
+        // (e.g. autostart windows deferred behind the login Activities overview when the screen locked)
+        // or opened while locked must still be restored on unlock. Only windows whose initial restore
+        // had already run before the lock are re-adopted for saving only.
+        const restoredIdsBeforeLock = this._disabledByLock === true
+            ? this._restoredIdsBeforeLock
+            : null;
         this._disabledByLock = false;
+        if (!restoredIdsBeforeLock) {
+            this._restoredIdsBeforeLock = null;
+        }
 
         this._adoptIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             this._adoptIdleId = 0;
+            this._restoredIdsBeforeLock = null;
             // Meta.TabList.NORMAL includes standard managed windows (filters out O-R windows usually)
             const windows = global.display.get_tab_list(Meta.TabList.NORMAL, null);
-            // Read by _setupListeners for the windows adopted in this loop only.
-            this._adoptWithoutRestore = adoptWithoutRestore;
+            // Read by _setupListeners for each window adopted in this loop only.
             for (const window of windows) {
+                this._adoptWithoutRestore = restoredIdsBeforeLock !== null &&
+                    restoredIdsBeforeLock.has(window.get_id());
                 this._onWindowCreated(window);
             }
             this._adoptWithoutRestore = false;
@@ -281,9 +291,26 @@ export default class DejaWindowExtension extends Extension {
 
     disable() {
         // A session lock switches GNOME to the 'unlock-dialog' session mode, which metadata.json does
-        // not declare, so the extension is disabled here and enabled again on unlock. Remember it, so
-        // the adopt walk in the next enable() re-tracks the still-open windows without restoring them.
+        // not declare, so the extension is disabled here and enabled again on unlock. Remember the
+        // primitive window IDs (no Meta.Window references) of windows whose initial restore already
+        // ran, so the adopt walk in the next enable() skips restoring those while still restoring
+        // windows whose restore was still deferred (e.g. login Overview) or that opened while locked.
         this._disabledByLock = Main.sessionMode.currentMode === 'unlock-dialog';
+        if (this._disabledByLock) {
+            const restoredIds = this._adoptIdleId && this._restoredIdsBeforeLock
+                ? new Set(this._restoredIdsBeforeLock)
+                : new Set();
+            if (this._handles) {
+                for (const [window, handle] of this._handles) {
+                    if (window && handle.isRestoreApplied) {
+                        restoredIds.add(window.get_id());
+                    }
+                }
+            }
+            this._restoredIdsBeforeLock = restoredIds;
+        } else {
+            this._restoredIdsBeforeLock = null;
+        }
 
         // Drop the adopt-existing-windows idle source if it is still pending
         if (this._adoptIdleId) {
